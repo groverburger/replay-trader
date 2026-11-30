@@ -640,6 +640,14 @@ void draw_legend(const Painter& P, const Layout& L, const Pane& pn, Rgba text) {
             return;
         }
         entry(r.label, r.col);
+        if (r.def)  // out:note lines, indented under the entry
+            for (const IndNote& nt : r.out->notes) {
+                if (static_cast<size_t>(nt.plot) >= r.def->plots.size()) continue;
+                Rgba c = r.plot_color(static_cast<size_t>(nt.plot));
+                P.fill(x + 14 * s, y - 1.5f * s, 12 * s, 3 * s, c.alpha(1));  // a line: the note's lines' colour
+                P.text(x + 30 * s, y, nt.text, size, text);
+                y += 15 * s;
+            }
         if (all_plots && r.def)  // oscillators: name the plots that have colours of their own
             for (size_t k = 0; k < r.def->plots.size(); ++k)
                 if (r.def->plots[k].has_color && r.def->plots[k].style == PlotDef::Line) entry(r.def->plots[k].name, r.plot_color(k));

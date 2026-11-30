@@ -629,6 +629,17 @@ bool run_indicator_in(lua_State* L, int gen, const ScriptDef& d, const Params& p
         }
         lua_pop(L, nc);
     }
+    if (lua_Integer cnt = count("_nn"); cnt > 0) {
+        int nc = columns({"_nt", "_nk"}), b = lua_gettop(L) - nc + 1;
+        for (lua_Integer k = 1; k <= std::min<lua_Integer>(cnt, 20); ++k) {  // a legend, not a log
+            lua_rawgeti(L, b, k);
+            const char* t = lua_tostring(L, -1);
+            std::string text = t ? t : "";
+            lua_pop(L, 1);
+            out.notes.push_back({text.substr(0, 120), plot_of(b + 1, k)});
+        }
+        lua_pop(L, nc);
+    }
     lua_getfield(L, o, "_orders");
     for (lua_Integer k = 1; lua_rawgeti(L, -1, k) == LUA_TTABLE; ++k) {
         IndOrder r;

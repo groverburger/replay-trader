@@ -82,6 +82,9 @@ shapes:
 - `out:bar_color(i, plot)` draws bar `i`'s candle in the plot's colour instead of green or red.
 - `out:highlight(i, plot, alpha)` shades a full-height column behind bar `i` in the plot's colour (alpha
   defaults to 0.15).
+- `out:note(text, plot)` adds a line of text under the indicator's legend entry, with a swatch in the plot's
+  colour. Use it to report a result, such as the "Chart patterns" indicator's "Ascending triangle: forming".
+  Notes come from the latest `calc`, so they change as the replay plays (up to 20 lines).
 - `out:order(side, kind, price, opts)` asks for an entry order (`trades = true` indicators only; see below).
 
 **Indicators that trade.** With `trades = true` in the definition, the indicator gets an **Auto-trade** box in the
@@ -99,13 +102,31 @@ enters from flat; the bracket works like a manual entry's (one stop for the posi
   - `"line"` (default).
   - `"step"`: each bar's value drawn flat across its own width. Use it for levels.
   - `"histogram"`: bars from zero. Add `color_by = "bar"` to colour each bar by its candle.
-  - `"markers"`: draws nothing itself, and exists to give markers, segments and bar marks a colour.
+  - `"markers"`: draws nothing itself, and exists to give markers, segments, bar marks and notes a colour.
 - **Pane options:** `range = { 0, 100 }` fixes the pane's scale, `levels = { 30, 70 }` draws reference lines,
   and `zero_based = true` starts the scale at 0.
 - **`label = function(p) return "My SMA " .. p.period end`** sets the legend text. The default is the name
   followed by the numeric params.
 - **`warmup = function(p) return 4 * p.period end`** sets how many bars before the view to compute from. The
   default is 4 × the largest integer param + 10.
+
+### Candlestick patterns
+
+The **Candles:** indicators mark Steve Nison's patterns (*Japanese Candlestick Charting Techniques*): engulfing,
+hammer and hanging man, shooting star and inverted hammer, piercing and dark-cloud cover, harami (and harami
+cross), morning and evening stars, doji, and three white soldiers and black crows. **Close beyond prior** marks a
+red candle followed by a green candle that closes above its high (and the reverse).
+
+- **Display.** The pattern's candles are recoloured: blue for bullish, purple for bearish by default. "Mark as"
+  can switch to shaded columns or small triangles instead. Green and red stay reserved for the chart's own
+  candles and for backtest trades.
+- **Trend filter.** Each pattern needs a prior trend (10 bars by default; 0 turns it off). Sizes such as "long
+  body" are relative to the average of the previous 14 bars.
+- **Confirmation.** Patterns that Nison says need confirmation (hanging man, inverted hammer) can wait for the
+  next candle, so they appear one bar late.
+
+The files share their helpers. Regenerate them with `tools/gen_candle_indicators.py` rather than editing one by
+hand.
 
 ## Strategies
 

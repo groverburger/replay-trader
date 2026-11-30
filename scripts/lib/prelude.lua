@@ -262,7 +262,8 @@ function __new_output(names)
   local out = setmetatable({ _pidx = {}, _orders = {},
                              _mn = 0, _mi = {}, _mp = {}, _mu = {}, _mk = {},              -- markers
                              _sn = 0, _s0 = {}, _s1 = {}, _sp = {}, _sk = {}, _sa = {},     -- segments
-                             _bn = 0, _bi = {}, _bk = {}, _ba = {}, _bc = {} }, OUT)        -- bar marks
+                             _bn = 0, _bi = {}, _bk = {}, _ba = {}, _bc = {},              -- bar marks
+                             _nn = 0, _nt = {}, _nk = {} }, OUT)                            -- legend notes
   for k, n in ipairs(names) do out[n] = {}; out._pidx[n] = k - 1 end
   return out
 end
@@ -296,6 +297,13 @@ function OUT:order(side, kind, price, opts)
 end
 -- A shaded column behind bar i, full pane height, in the plot's colour (alpha defaults to 0.15).
 function OUT:highlight(i, plot, alpha) bar_mark(self, i, plot, alpha or 0.15, false) end
+-- A line of text under the indicator's legend entry, with a swatch in the plot's colour (results such as
+-- "Ascending triangle, forming"). Notes come from the latest calc, so they change as the replay plays.
+function OUT:note(text, plot)
+  local k = self._nn + 1
+  self._nn = k
+  self._nt[k], self._nk[k] = tostring(text), self._pidx[plot] or 0
+end
 
 -------------------------------------------------------------------------------- strategy context (used by the app)
 function __make_ctx(core)

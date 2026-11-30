@@ -96,6 +96,10 @@ struct IndBarMark {  // out:bar_color (candle = true) or out:highlight (a shaded
     float alpha;
     bool candle;
 };
+struct IndNote {  // out:note: a legend line under the indicator's entry
+    std::string text;
+    int plot;
+};
 struct IndOrder {  // out:order: the entry an indicator wants working (bracket distances -1: the ticket's)
     int side = 1;
     OrderType kind = OrderType::Stop;
@@ -109,6 +113,7 @@ struct IndOutput {
     std::vector<IndMarker> markers;
     std::vector<IndSegment> segments;
     std::vector<IndBarMark> bars;
+    std::vector<IndNote> notes;
     std::vector<IndOrder> orders;
     std::string error;
 };
