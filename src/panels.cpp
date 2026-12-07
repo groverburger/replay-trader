@@ -741,20 +741,23 @@ void trades_panel(float dt) {
 // Net P&L, fees and win rate by the year each trade closed.
 void by_year_table(const std::vector<RoundTrip>& trips) {
     auto year_of = [](int64_t t) { int y, mo, d; civil_from_days(floor_div(t, 1440), y, mo, d); return y; };
-    struct Year { int year, n = 0, wins = 0; double net = 0, fee = 0; };
+    struct Year { int year, n = 0, wins = 0, nr = 0; double net = 0, fee = 0, r = 0; };
+    bool any_r = false;
     std::vector<Year> ys;
     for (const RoundTrip& t : trips) {
         int y = year_of(t.t_out);
         if (ys.empty() || ys.back().year != y) ys.push_back({y});
         Year& e = ys.back();
         ++e.n, e.wins += t.pnl > 0, e.net += t.pnl, e.fee += t.fee;
+        if (t.risk_pts > 0) ++e.nr, e.r += t.r, any_r = true;
     }
     float row_h = ImGui::GetTextLineHeightWithSpacing();
     float h = row_h * (std::min<int>(static_cast<int>(ys.size()), 12) + 1) + 6;
     ImGuiTableFlags tf = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingStretchProp;
-    if (!ImGui::BeginTable("##bt_years", 5, tf, ImVec2(-1, h))) return;
+    if (!ImGui::BeginTable("##bt_years", any_r ? 7 : 5, tf, ImVec2(-1, h))) return;
     ImGui::TableSetupScrollFreeze(0, 1);
     for (const char* c : {"Year", "Trades", "Net", "Fees", "Win"}) ImGui::TableSetupColumn(c);
+    if (any_r) ImGui::TableSetupColumn("Net R"), ImGui::TableSetupColumn("R/trade");
     ImGui::TableHeadersRow();
     for (const Year& e : ys) {
         ImGui::TableNextRow();
@@ -763,9 +766,18 @@ void by_year_table(const std::vector<RoundTrip>& trips) {
         ImGui::TableNextColumn(), color_text(e.net >= 0 ? kBuy : kSell, money_k(e.net));
         ImGui::TableNextColumn(), ImGui::TextUnformatted(money_k(e.fee).c_str());
         ImGui::TableNextColumn(), ImGui::Text("%.0f%%", 100.0 * e.wins / e.n);
+        if (!any_r) continue;
+        ImGui::TableNextColumn();
+        if (e.nr) color_text(e.r >= 0 ? kBuy : kSell, fmt_str("%+.1f", e.r));
+        else dim_text("-");
+        ImGui::TableNextColumn();
+        if (e.nr) ImGui::Text("%+.3f", e.r / e.nr);
+        else dim_text("-");
     }
     ImGui::EndTable();
 }
+
+bool res_has_trace() { return g.bt_result.trace && !g.bt_result.trace->plots.empty(); }
 
 void strategy_panel() {
     std::vector<std::string> names, ids;
@@ -805,6 +817,8 @@ void strategy_panel() {
         if (on) start_strategy();
         else stop_strategy();
     }
+    if (d && !d->plots.empty() && !g.auto_trade && !(res_has_trace()))
+        dim_wrapped("Its plots show on the chart after a backtest, or while it trades the replay.");
     std::string st = g.auto_trade ? "Trading the replay on the paper account above."
                    : !g.strat.error().empty() ? "Stopped: " + g.strat.error().substr(0, g.strat.error().find('\n')) : "";
     if (!st.empty()) dim_wrapped(st);
@@ -906,6 +920,17 @@ void strategy_panel() {
             std::snprintf(buf, sizeof buf, "Best %s   worst %s   longest losing run %d", money_k(s.largest_win).c_str(),
                           money_k(s.largest_loss).c_str(), s.max_consec_losses);
             ImGui::TextUnformatted(buf);
+            if (s.r_trades) {  // results per unit of risk (each entry's opts.risk, or its stop_loss distance)
+                std::snprintf(buf, sizeof buf, "In R: %+.1fR   %+.3fR / trade   avg win %+.2fR   avg loss %+.2fR", s.r_total,
+                              s.r_total / s.r_trades, s.r_win, s.r_loss);
+                color_text(s.r_total >= 0 ? kBuy : kSell, buf);
+                std::snprintf(buf, sizeof buf, "Best %+.2fR   worst %+.2fR   beyond -2R %.1f%%   max DD %.1fR   Sharpe %.2f (daily R)",
+                              s.r_best, s.r_worst, s.r_beyond2, s.r_max_dd, s.r_sharpe);
+                ImGui::TextUnformatted(buf);
+                if (s.r_trades < s.trades) dim_wrapped(fmt_str("R counts %d of %d trades: the others had no risk set.", s.r_trades, s.trades));
+            } else {
+                dim_wrapped("No results in R: give entries a risk (opts.risk = points, or a stop_loss).");
+            }
             std::snprintf(buf, sizeof buf, "Avg hold %.0f min   fees %s   %s to %s, %d sessions%s", s.avg_minutes, money_k(s.fees).c_str(),
                           fmt_time(res.from, "%Y-%m-%d").c_str(), fmt_time(res.to, "%Y-%m-%d").c_str(), s.days,
                           res.qc_rolls ? ", QuantConnect rolls" : "");
@@ -916,6 +941,8 @@ void strategy_panel() {
         }
     }
     backtest_curve_draw(std::round(56 * ui_scale()));
+    if (ImGui::IsItemHovered() && res.path) ImGui::SetTooltip("Click to open the equity window (inside each trade)");
+    if (ImGui::IsItemClicked() && res.path) g.eq_window = true;
     if (!res.trips.empty() && !busy) {
         int n = static_cast<int>(res.trips.size());
         Row rn{1, 1.3f, 1};
@@ -932,6 +959,10 @@ void strategy_panel() {
         ImGui::Checkbox("Show trades on chart", &g.bt_show);
         ImGui::SameLine();
         dim_text("[ and ] step");
+        Row re{1, 1};
+        if (button(g.eq_window ? "Equity window (open)" : "Equity inside trades", re.next())) g.eq_window = !g.eq_window;
+        ImGui::SameLine();
+        ImGui::Checkbox("Strategy's plots", &g.strat_plots);
         // the trade list: click a row to jump to that trade
         float row_h = ImGui::GetTextLineHeightWithSpacing();
         ImGuiTableFlags tf = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_SizingStretchProp;
@@ -961,7 +992,9 @@ void strategy_panel() {
                     ImGui::TableNextColumn();
                     color_text(t.side > 0 ? kBuy : kSell, t.side > 0 ? "long" : "short");
                     ImGui::TableNextColumn();
-                    color_text(t.pnl >= 0 ? kBuy : kSell, money_k(t.pnl));
+                    color_text(t.pnl >= 0 ? kBuy : kSell, t.risk_pts > 0 ? fmt_str("%+.2fR", t.r) : money_k(t.pnl));
+                    if (t.risk_pts > 0 && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s, 1 R = %.2f pt", money_k(t.pnl).c_str(), t.risk_pts);
                 }
             }
             if (scroll) P.bt_shown_sel = g.bt_sel;

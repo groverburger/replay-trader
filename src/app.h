@@ -99,6 +99,9 @@ struct App {
     Params strat_params;
     bool auto_trade = false;
     StrategyRun strat;
+    StratTrace strat_trace;     // what the strategy trading the replay plotted
+    bool strat_plots = true;    // draw the strategy's plots on the chart (the replay's run, else the last backtest's)
+    bool eq_window = false;     // the backtest equity window is open
     Backtest bt;
     BacktestResult bt_result;
     int bt_seen = 0;            // bt.runs() whose result is in bt_result

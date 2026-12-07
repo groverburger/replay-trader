@@ -317,6 +317,13 @@ int run_backtest_cli(const char* id, const char* from_s, const char* to_s, const
                 s.wins ? s.gross_win / s.wins : 0.0, losses ? -s.gross_loss / losses : 0.0, s.net / std::max(1, s.trades));
     std::printf("max DD $%.0f  Sharpe %.2f  days up %.0f%%  best $%.0f  worst $%.0f  losing run %d  avg hold %.0f min  fees $%.0f\n",
                 s.max_dd, s.sharpe, s.pct_days_up, s.largest_win, s.largest_loss, s.max_consec_losses, s.avg_minutes, s.fees);
+    if (s.r_trades)
+        std::printf("in R (%d of %d trades with a risk): total %+.1fR  %+.3fR/trade  avg win %+.2fR  avg loss %+.2fR  "
+                    "best %+.2fR  worst %+.2fR  beyond -2R %.1f%%  max DD %.1fR  Sharpe %.2f (daily R)\n",
+                    s.r_trades, s.trades, s.r_total, s.r_total / s.r_trades, s.r_win, s.r_loss, s.r_best, s.r_worst,
+                    s.r_beyond2, s.r_max_dd, s.r_sharpe);
+    else
+        std::printf("in R: no trade had a risk (set opts.risk or a stop_loss on entries)\n");
     size_t shown = 0;
     for (const std::string& l : r.log)
         if (shown++ < 8) std::printf("  log: %s\n", l.c_str());
@@ -325,14 +332,18 @@ int run_backtest_cli(const char* id, const char* from_s, const char* to_s, const
         if (l.find("gap in the data") != std::string::npos) std::printf("  warning: %s\n", l.c_str());
     std::printf("costs: %s\n", r.costs.c_str());
     if (cost.by_year && !r.trips.empty()) {  // by the year each trade closed
-        std::printf("year  trades    net $   fees $  fee/trade   win%%\n");
+        std::printf("year  trades    net $   fees $  fee/trade   win%%   net R   R/trade\n");
         auto year_of = [](int64_t t) { int y, mo, d; civil_from_days(floor_div(t, 1440), y, mo, d); return y; };
         for (size_t k = 0; k < r.trips.size();) {
-            int y = year_of(r.trips[k].t_out), n = 0, w = 0;
-            double net = 0, fee = 0;
-            for (; k < r.trips.size() && year_of(r.trips[k].t_out) == y; ++k)
+            int y = year_of(r.trips[k].t_out), n = 0, w = 0, nr = 0;
+            double net = 0, fee = 0, rs = 0;
+            for (; k < r.trips.size() && year_of(r.trips[k].t_out) == y; ++k) {
                 ++n, net += r.trips[k].pnl, fee += r.trips[k].fee, w += r.trips[k].pnl > 0;
-            std::printf("%d  %6d  %7.0f  %7.0f  %9.2f  %5.1f\n", y, n, net, fee, fee / n, 100.0 * w / n);
+                if (r.trips[k].risk_pts > 0) ++nr, rs += r.trips[k].r;
+            }
+            std::printf("%d  %6d  %7.0f  %7.0f  %9.2f  %5.1f", y, n, net, fee, fee / n, 100.0 * w / n);
+            if (nr) std::printf("  %+6.1f  %+8.3f\n", rs, rs / nr);
+            else std::printf("       -         -\n");
         }
     }
     if (csv) std::printf(export_trips_csv(csv, r.trips) ? "trades written to %s\n" : "could not write %s\n", csv);
@@ -434,6 +445,7 @@ void frame(float dt) {
         if (g.playing || chart_animating()) keep_animating();
     }
     ImGui::End();
+    if (g_trading) equity_window();
 }
 
 void wake_from_worker() { poke(); }
@@ -467,19 +479,32 @@ namespace {
 
 // --show-strategy (documentation screenshots): the opening range breakout trading the replay, with a backtest.
 void show_strategy() {
-    for (const char* id : {"session_levels", "opening_range", "vwap"}) g.inds.push_back(make_ind(id, g.next_uid++));
-    select_strategy("orb");
-    start_strategy();
+    // developer overrides: RT_SHOT_STRAT (strategy id), RT_SHOT_FROM / RT_SHOT_TO (backtest dates), RT_SHOT_INDS
+    // (indicators, "" for none), RT_SHOT_NOAUTO (don't trade the replay), RT_SHOT_EQ (open the equity window)
+    const char* sid = std::getenv("RT_SHOT_STRAT") ? std::getenv("RT_SHOT_STRAT") : "orb";
+    std::string ids = std::getenv("RT_SHOT_INDS") ? std::getenv("RT_SHOT_INDS") : "session_levels,opening_range,vwap";
+    for (size_t a = 0; a < ids.size();) {
+        size_t b = ids.find(',', a);
+        if (b == std::string::npos) b = ids.size();
+        if (b > a) g.inds.push_back(make_ind(ids.substr(a, b - a).c_str(), g.next_uid++));
+        a = b + 1;
+    }
+    if (const char* tf = std::getenv("RT_SHOT_TF")) g.tf_idx = std::clamp(std::atoi(tf), 0, kNumTfs - 1);  // 6: daily
+    select_strategy(sid);
+    if (!std::getenv("RT_SHOT_NOAUTO")) start_strategy();
     advance(80);
-    const ScriptDef* d = g_scripts.find(true, "orb");
+    const ScriptDef* d = g_scripts.find(true, sid);
     int64_t from = 0, to = 0;
-    if (!d || !parse_minutes("2025-01-01", from) || !parse_minutes("2025-12-31", to)) return;
+    const char* f = std::getenv("RT_SHOT_FROM") ? std::getenv("RT_SHOT_FROM") : "2025-01-01";
+    const char* t = std::getenv("RT_SHOT_TO") ? std::getenv("RT_SHOT_TO") : "2025-12-31";
+    if (!d || !parse_minutes(f, from) || !parse_minutes(t, to)) return;
     g.bt.start(*d, g.strat_params, &g.m, from, to + 1440, g.broker, false);
     while (g.bt.running()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     g.bt_result = g.bt.result();
     g.bt_seen = g.bt.runs();
     if (const char* k = std::getenv("RT_SHOT_TRADE")) goto_trade(std::atoi(k) - 1);  // e.g. 5: the fifth trade
     if (const char* z = std::getenv("RT_SHOT_ZOOM")) chart_zoom_out(std::atof(z));
+    if (std::getenv("RT_SHOT_EQ")) g.eq_window = true;
     panels_scroll_to_end();
 }
 

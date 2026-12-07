@@ -5,6 +5,7 @@
 -- 09:30 open (an up day); short is mirrored on down days. Exit when z has moved `exit_z` past the average on
 -- the other side (z >= +exit_z for a long), after `max_hold` minutes, or at `flat` (default 15:00). No stop
 -- unless `stop_sd` > 0. Entries from `start` to `last_entry`, one position at a time. Market orders.
+-- Results in R: 1 R is one 15-minute standard deviation of closes at entry (opts.risk), stop or no stop.
 --
 -- Why it might pay: inside the hour, NQ's regular-hours minute moves partly cancel (variance ratio of 60-minute
 -- to 1-minute moves about 0.93 since 2020), while across hours the day's direction tends to persist. A pullback
@@ -61,7 +62,10 @@ return strategy {
     local need = p.min_stretch_bp > 0 and p.min_stretch_bp * 1e-4 * bar.close or p.min_stretch
     if side == 0 or math.abs(dev) < need then return end
     if p.with_day and side ~= day then return end
-    local opts = p.stop_sd > 0 and { stop_loss = ctx:round_tick(math.max(ctx.tick, p.stop_sd * sd)) } or nil
+    -- 1 R = one 15-minute standard deviation at entry: the yardstick the entry and exit are set in, so results
+    -- in R compare across price levels. With no stop a trade can lose more than 1 R (see "beyond -2R").
+    local opts = { risk = sd }
+    if p.stop_sd > 0 then opts.stop_loss = ctx:round_tick(math.max(ctx.tick, p.stop_sd * sd)) end
     if side > 0 then ctx:buy(p.qty, opts) else ctx:sell(p.qty, opts) end
     v.held = 0
   end,

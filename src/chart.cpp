@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -650,14 +651,15 @@ void draw_legend(const Painter& P, const Layout& L, const Pane& pn, Rgba text) {
             }
         if (all_plots && r.def)  // oscillators: name the plots that have colours of their own
             for (size_t k = 0; k < r.def->plots.size(); ++k)
-                if (r.def->plots[k].has_color && r.def->plots[k].style == PlotDef::Line) entry(r.def->plots[k].name, r.plot_color(k));
+                if (r.def->plots[k].has_color && (r.def->plots[k].style == PlotDef::Line || r.def->plots[k].style == PlotDef::Step))
+                    entry(r.def->plots[k].name, r.plot_color(k));
     };
     if (pn.pm->price) {
         char buf[32];
         std::snprintf(buf, sizeof buf, "NQ %s", kTfNames[g.tf_idx]);
         P.text(x, y, buf, size * 1.1f, text);
         y += 16 * s;
-        for (int k : M.overlays) result_entries(M.results[k], false);
+        for (int k : M.overlays) result_entries(M.results[k], M.results[k].uid < 0);  // strategies: name their plots
     } else if (pn.pm->result >= 0) {
         result_entries(M.results[pn.pm->result], true);
     }
@@ -995,6 +997,368 @@ void equity_draw(float h) {
 
 void backtest_curve_draw(float h) { draw_curve(h, g.bt_result.equity, "backtest equity: run a backtest"); }
 
+// ---------------------------------------------------------------- backtest equity window
+// The last backtest's equity marked to market each minute inside its trades (EquityPath), zoomable from the whole
+// test down to one trade. x is time (minutes) or the trade axis (episode e spans [e, e + 1), its minutes spread
+// evenly). Wheel zooms, drag pans, double-click fits, a click on a trade opens it on the chart.
+namespace {
+struct EqView {
+    const EquityPath* path = nullptr;
+    int mode = 0;                    // 0 time, 1 trades
+    double x0 = 0, x1 = 1;
+    bool follow = true;              // zoom to the trade selected in the Strategy panel
+    int sel_seen = -2;
+    bool dragging = false, moved = false;
+    float drag_px = 0;
+    double drag_x0 = 0, drag_x1 = 0;
+} EV;
+
+double ev_lo(const EquityPath& p) { return EV.mode == 0 ? static_cast<double>(p.from) : 0.0; }
+double ev_hi(const EquityPath& p) {
+    return EV.mode == 0 ? static_cast<double>(std::max(p.to, p.from + 1)) : std::max<double>(1, p.episodes.size());
+}
+void ev_fit(const EquityPath& p) { EV.x0 = ev_lo(p), EV.x1 = ev_hi(p); }
+void ev_clamp(const EquityPath& p) {
+    double lo = ev_lo(p), hi = ev_hi(p), min_span = EV.mode == 0 ? 10.0 : 0.02;
+    double span = std::clamp(EV.x1 - EV.x0, min_span, hi - lo);
+    if (EV.x0 < lo) EV.x0 = lo;
+    if (EV.x0 + span > hi) EV.x0 = hi - span;
+    EV.x1 = EV.x0 + span;
+}
+// x of point k (inside episode e) on the current axis
+double ev_x(const EquityPath& p, int e, size_t k) {
+    if (EV.mode == 0) return p.t[k];
+    // each recorded minute gets the same width (closed hours take no room); a small gap at each side of the trade
+    const EquityPath::Episode& ep = p.episodes[e];
+    double d = static_cast<double>(ep.p1) - 1 - ep.p0;
+    return e + (d > 0 ? (static_cast<double>(k) - ep.p0) / d : 0.5) * 0.9 + 0.05;
+}
+// the episode drawn at x (trade axis), or containing time x
+int ev_episode_at(const EquityPath& p, double x) {
+    if (EV.mode == 1) {
+        int e = static_cast<int>(std::floor(x));
+        return e >= 0 && e < static_cast<int>(p.episodes.size()) ? e : -1;
+    }
+    return p.episode_of(static_cast<int64_t>(std::llround(x)));
+}
+// the first backtest trade of episode e
+int ev_trip_of(int e) {
+    const auto& tr = g.bt_result.trips;
+    const EquityPath::Episode& ep = EV.path->episodes[e];
+    auto it = std::lower_bound(tr.begin(), tr.end(), static_cast<int64_t>(ep.t0), [](const RoundTrip& r, int64_t t) { return r.t_in < t; });
+    return it == tr.end() ? static_cast<int>(tr.size()) - 1 : static_cast<int>(it - tr.begin());
+}
+void ev_focus_trip(const EquityPath& p, int k) {
+    const auto& tr = g.bt_result.trips;
+    if (k < 0 || k >= static_cast<int>(tr.size())) return;
+    int e = p.episode_of(tr[k].t_in);
+    if (e < 0) return;
+    const EquityPath::Episode& ep = p.episodes[e];
+    if (EV.mode == 1) {
+        EV.x0 = e - 0.6, EV.x1 = e + 1.6;
+    } else {
+        double d = std::max(30.0, static_cast<double>(ep.t1 - ep.t0));
+        EV.x0 = ep.t0 - 0.35 * d, EV.x1 = ep.t1 + 0.35 * d;
+    }
+    ev_clamp(p);
+}
+
+std::string money_str(double v) {
+    char b[32];
+    double a = std::fabs(v);
+    if (a >= 1e6) std::snprintf(b, sizeof b, "%s$%.2fM", v < 0 ? "-" : "", a / 1e6);
+    else std::snprintf(b, sizeof b, "%s$%.0f", v < 0 ? "-" : "", a);
+    return b;
+}
+}  // namespace
+
+void equity_window() {
+    if (!g.eq_window) return;
+    const BacktestResult& res = g.bt_result;
+    float s = ui_scale();
+    ImGui::SetNextWindowSize(ImVec2(900 * s, 430 * s), ImGuiCond_FirstUseEver);
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.55f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    if (!ImGui::Begin("Backtest equity", &g.eq_window, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::End();
+        return;
+    }
+    const EquityPath* pp = res.path.get();
+    if (!pp || pp->episodes.empty()) {
+        ImGui::TextDisabled("Run a backtest with trades: its equity inside each trade shows here.");
+        ImGui::End();
+        return;
+    }
+    const EquityPath& p = *pp;
+    if (EV.path != pp) {
+        EV.path = pp, EV.sel_seen = -2;
+        if (std::getenv("RT_SHOT_EQMODE")) EV.mode = std::atoi(std::getenv("RT_SHOT_EQMODE"));  // screenshots: 1 = trades
+        ev_fit(p);
+    }
+    // controls
+    const char* modes[] = {"Time", "Trades"};
+    ImGui::SetNextItemWidth(110 * s);
+    int mode = EV.mode;
+    if (ImGui::Combo("##eqmode", &mode, modes, 2) && mode != EV.mode) {
+        // keep roughly the same trades in view
+        int e0 = ev_episode_at(p, EV.x0), e1 = ev_episode_at(p, EV.x1);
+        auto ep_at = [&](double x, bool lo) {  // nearest episode index for a time x
+            auto it = std::lower_bound(p.episodes.begin(), p.episodes.end(), x, [](const EquityPath::Episode& e, double v) { return e.t1 < v; });
+            int k = static_cast<int>(it - p.episodes.begin());
+            return std::clamp(lo ? k : k, 0, static_cast<int>(p.episodes.size()) - 1);
+        };
+        if (mode == 1) {  // time -> trades
+            int a = e0 >= 0 ? e0 : ep_at(EV.x0, true), b = e1 >= 0 ? e1 : ep_at(EV.x1, false);
+            EV.mode = 1, EV.x0 = a, EV.x1 = b + 1.0;
+        } else {
+            int a = std::clamp(static_cast<int>(std::floor(EV.x0)), 0, static_cast<int>(p.episodes.size()) - 1);
+            int b = std::clamp(static_cast<int>(std::ceil(EV.x1)) - 1, 0, static_cast<int>(p.episodes.size()) - 1);
+            EV.mode = 0, EV.x0 = p.episodes[a].t0, EV.x1 = p.episodes[b].t1;
+            double pad = std::max(30.0, (EV.x1 - EV.x0) * 0.05);
+            EV.x0 -= pad, EV.x1 += pad;
+        }
+        ev_clamp(p);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Fit all")) ev_fit(p);
+    ImGui::SameLine();
+    ImGui::Checkbox("Zoom to the selected trade", &EV.follow);
+    ImGui::SameLine();
+    ImGui::TextDisabled("wheel: zoom   drag: pan   double-click: fit   click a trade: open it on the chart");
+    if (EV.follow && g.bt_sel != EV.sel_seen) {
+        if (g.bt_sel >= 0) ev_focus_trip(p, g.bt_sel);
+        EV.sel_seen = g.bt_sel;
+    }
+
+    // plot area
+    ImVec2 o = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
+    float w = std::max(avail.x, 50.0f), h = std::max(avail.y, 50.0f);
+    ImGui::InvisibleButton("##eqplot", ImVec2(w, h));
+    bool hovered = ImGui::IsItemHovered();
+    Painter P{ImGui::GetWindowDrawList(), o.x, o.y};
+    Rgba region = style_color(ImGuiCol_WindowBg), text = style_color(ImGuiCol_Text);
+    P.round_rect(0, 0, w, h, 3 * s, {region.r * 0.72f, region.g * 0.72f, region.b * 0.72f, 1});
+    float axis_w = 70 * s, xlab = 20 * s;
+    Box b{6 * s, 6 * s, w - axis_w, h - xlab};
+    auto px = [&](double x) { return b.x0 + static_cast<float>((x - EV.x0) / (EV.x1 - EV.x0)) * b.w(); };
+    auto xv = [&](float x) { return EV.x0 + (x - b.x0) / b.w() * (EV.x1 - EV.x0); };
+    float mx = io.MousePos.x - o.x, my = io.MousePos.y - o.y;
+
+    // input: wheel zoom about the pointer, drag pan, double-click fit, click opens a trade
+    if (hovered) {
+        for (ScrollEvent& e : frame_scroll()) {
+            if (e.dy != 0) {
+                double f = std::pow(0.85, e.dy / kNotch), at = xv(mx);
+                EV.x0 = at - (at - EV.x0) * f, EV.x1 = at + (EV.x1 - at) * f;
+                ev_clamp(p);
+            }
+            if (e.dx != 0) {
+                double d = -e.dx / b.w() * (EV.x1 - EV.x0);
+                EV.x0 += d, EV.x1 += d;
+                ev_clamp(p);
+            }
+            e.dx = e.dy = 0;
+        }
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) ev_fit(p);
+    }
+    if (ImGui::IsItemActivated()) EV.dragging = true, EV.moved = false, EV.drag_px = mx, EV.drag_x0 = EV.x0, EV.drag_x1 = EV.x1;
+    if (EV.dragging) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (std::fabs(mx - EV.drag_px) > 3 * s) EV.moved = true;
+            if (EV.moved) {
+                double d = -(mx - EV.drag_px) / b.w() * (EV.drag_x1 - EV.drag_x0);
+                EV.x0 = EV.drag_x0 + d, EV.x1 = EV.drag_x1 + d;
+                ev_clamp(p);
+            }
+        } else {
+            EV.dragging = false;
+            if (!EV.moved && b.in(mx, my) && !ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                int e = ev_episode_at(p, xv(mx));
+                if (e >= 0) {
+                    int k = ev_trip_of(e);
+                    EV.sel_seen = k;  // already in view: don't re-zoom
+                    goto_trade(k);
+                }
+            }
+        }
+    }
+
+    // the episodes in view
+    int ne = static_cast<int>(p.episodes.size());
+    int e0, e1;
+    if (EV.mode == 1) {
+        e0 = std::clamp(static_cast<int>(std::floor(EV.x0)), 0, ne - 1), e1 = std::clamp(static_cast<int>(std::ceil(EV.x1)), 0, ne - 1);
+    } else {
+        auto first = std::lower_bound(p.episodes.begin(), p.episodes.end(), EV.x0, [](const EquityPath::Episode& e, double v) { return e.t1 < v; });
+        auto last = std::upper_bound(p.episodes.begin(), p.episodes.end(), EV.x1, [](double v, const EquityPath::Episode& e) { return v < e.t0; });
+        e0 = static_cast<int>(first - p.episodes.begin()), e1 = static_cast<int>(last - p.episodes.begin()) - 1;
+    }
+    // columns: one per device pixel, each with the first, lowest, highest and last equity drawn there
+    struct Col {
+        float x, first, lo, hi, last;
+    };
+    std::vector<Col> cols;
+    float colw = 1.0f / px_scale();
+    auto add = [&](double x, float v) {
+        float X = px(x);
+        if (!cols.empty() && std::fabs(cols.back().x - X) < colw) {
+            Col& c = cols.back();
+            c.lo = std::min(c.lo, v), c.hi = std::max(c.hi, v), c.last = v;
+        } else {
+            cols.push_back({X, v, v, v, v});
+        }
+    };
+    // equity before the first episode in view (time axis: a flat line from the left edge)
+    float start_eq = e0 > 0 && e0 < ne ? p.episodes[e0].eq0 : 0.0f;
+    if (EV.mode == 0) add(std::max(EV.x0, static_cast<double>(p.from)), e0 < ne ? (e0 <= e1 ? start_eq : p.episodes[std::min(e0, ne) - 1].eq1) : p.v.back());
+    for (int e = e0; e <= e1 && e < ne; ++e) {
+        const EquityPath::Episode& ep = p.episodes[e];
+        double xa = EV.mode == 0 ? ep.t0 : e + 0.05, xb = EV.mode == 0 ? ep.t1 : e + 0.95;
+        if (px(xb) - px(xa) < 3 * colw) {  // narrower than a few pixels: its summary
+            add(xa, ep.eq0);
+            add(xa, ep.lo), add(xa, ep.hi);
+            add(xb, ep.eq1);
+            continue;
+        }
+        // the points in view (the episode's are in time order)
+        size_t k0 = ep.p0, k1 = ep.p1;
+        if (EV.mode == 0) {
+            auto beg = p.t.begin();
+            k0 = std::max<size_t>(ep.p0, static_cast<size_t>(std::lower_bound(beg + ep.p0, beg + ep.p1, static_cast<int32_t>(EV.x0)) - beg));
+            if (k0 > ep.p0) --k0;
+            k1 = std::min<size_t>(ep.p1, static_cast<size_t>(std::upper_bound(beg + k0, beg + ep.p1, static_cast<int32_t>(EV.x1)) - beg) + 1);
+        }
+        for (size_t k = k0; k < k1; ++k) add(ev_x(p, e, k), p.v[k]);
+    }
+    if (EV.mode == 0) {
+        float end_eq = e1 >= 0 && e1 < ne ? p.episodes[e1].eq1 : start_eq;
+        if (e1 < e0 && e0 > 0) end_eq = p.episodes[e0 - 1].eq1;
+        add(std::min(EV.x1, static_cast<double>(p.to)), end_eq);
+    }
+    // y range from what is drawn
+    double lo = INFINITY, hi = -INFINITY;
+    for (const Col& c : cols) lo = std::min<double>(lo, c.lo), hi = std::max<double>(hi, c.hi);
+    if (!std::isfinite(lo)) lo = 0, hi = 1;
+    if (hi - lo < 1) lo -= 0.5, hi += 0.5;
+    double pad = (hi - lo) * 0.08;
+    lo -= pad, hi += pad;
+    auto py = [&](double v) { return b.y1 - static_cast<float>((v - lo) / (hi - lo)) * b.h(); };
+
+    // trades: shaded when wide enough (green won, red lost), the selected one brighter
+    const auto& trips = res.trips;
+    int sel_e = g.bt_sel >= 0 && g.bt_sel < static_cast<int>(trips.size()) ? p.episode_of(trips[g.bt_sel].t_in) : -1;
+    for (int e = e0; e <= e1 && e < ne; ++e) {
+        const EquityPath::Episode& ep = p.episodes[e];
+        double xa = EV.mode == 0 ? ep.t0 : e + 0.05, xb = EV.mode == 0 ? ep.t1 : e + 0.95;
+        float a = px(xa), c = px(xb);
+        if (c - a < 2 * s && e != sel_e) continue;
+        Rgba col = ep.eq1 >= ep.eq0 ? kBuy : kSell;
+        P.rect(a, b.y0, std::max(c, a + colw), b.y1, col.alpha(e == sel_e ? 0.22f : 0.07f), b);
+        if (c - a >= 6 * s) {
+            P.line(a, py(ep.eq0), c, py(ep.eq0), P.hair(), text.alpha(0.25f), b);  // the equity at entry
+        }
+    }
+    // grid and axes
+    double step = nice_step(hi - lo, b.h() / (34 * s));
+    for (double v = std::ceil(lo / step) * step; v <= hi; v += step) {
+        float y = py(v);
+        P.line(b.x0, y, b.x1, y, P.hair(), text.alpha(0.07f), b);
+        P.text(b.x1 + 6 * s, y, money_str(std::fabs(v) < step * 1e-6 ? 0 : v), kFont * s, text.alpha(0.6f));
+    }
+    if (lo < 0 && hi > 0) P.line(b.x0, py(0), b.x1, py(0), P.hair(), text.alpha(0.3f), b);
+    {  // x labels
+        float last_x = -1e9f;
+        if (EV.mode == 1) {
+            double xstep = std::max(1.0, nice_step(EV.x1 - EV.x0, b.w() / (80 * s)));
+            for (double x = std::ceil(EV.x0 / xstep) * xstep; x <= EV.x1; x += xstep) {
+                float X = px(x + 0.5);
+                if (x >= ne || X - last_x < 50 * s) continue;
+                std::string lab = "#" + std::to_string(static_cast<int>(x) + 1);
+                P.text(X - text_w(lab, kFont * s) / 2, b.y1 + 10 * s, lab, kFont * s, text.alpha(0.6f));
+                last_x = X;
+            }
+        } else {
+            double span = EV.x1 - EV.x0;
+            static const double steps[] = {1, 5, 15, 30, 60, 120, 240, 720, 1440, 2880, 10080, 20160, 43200, 86400, 129600, 259200, 525600, 1051200, 2628000};
+            double need = span / std::max(1.0f, b.w() / (110 * s)), xs = steps[0];
+            for (double st : steps) if ((xs = st) >= need) break;
+            const char* f = span > 3 * 525600 ? "%Y" : span > 120 * 1440 ? "%Y-%m" : span > 3 * 1440 ? "%Y-%m-%d" : "%m-%d %H:%M";
+            for (double x = std::ceil(EV.x0 / xs) * xs; x <= EV.x1; x += xs) {
+                float X = px(x);
+                std::string lab = fmt_time(static_cast<int64_t>(x), f);
+                float tw = text_w(lab, kFont * s);
+                if (X - tw / 2 - last_x < 12 * s) continue;
+                P.line(X, b.y0, X, b.y1, P.hair(), text.alpha(0.05f), b);
+                P.text(X - tw / 2, b.y1 + 10 * s, lab, kFont * s, text.alpha(0.6f));
+                last_x = X + tw / 2;
+            }
+        }
+    }
+    // the curve
+    // each column's range as a vertical line, and one polyline through the columns' first and last values (a
+    // polyline that doubles back on itself draws badly)
+    double final_eq = p.v.back();
+    Rgba curve = final_eq >= 0 ? kBuy : kSell;
+    std::vector<ImVec2> pts;
+    pts.reserve(cols.size() * 2);
+    for (const Col& c : cols) {
+        if (c.hi - c.lo > 0 && py(c.lo) - py(c.hi) > 1.0f) P.line(c.x, py(c.lo), c.x, py(c.hi), std::max(1.0f * s, P.hair()), curve, b);
+        pts.push_back(ImVec2(c.x, py(c.first)));
+        if (c.last != c.first) pts.push_back(ImVec2(c.x, py(c.last)));
+    }
+    P.polyline(pts, 1.4f * s, curve, b);
+
+    // hover: the equity there, and the trade it is in
+    if (hovered && b.in(mx, my) && !EV.moved) {
+        P.line(mx, b.y0, mx, b.y1, P.hair(), text.alpha(0.3f), b);
+        double x = xv(mx);
+        int e = ev_episode_at(p, x);
+        int64_t t;
+        double eq;
+        if (e >= 0) {
+            const EquityPath::Episode& ep = p.episodes[e];
+            size_t k;
+            if (EV.mode == 0) {
+                t = static_cast<int64_t>(std::llround(x));
+                auto beg = p.t.begin();
+                k = static_cast<size_t>(std::upper_bound(beg + ep.p0, beg + ep.p1, static_cast<int32_t>(t)) - beg);
+                k = k > ep.p0 ? k - 1 : ep.p0;
+            } else {
+                double f = std::clamp((x - e - 0.05) / 0.9, 0.0, 1.0);
+                k = ep.p0 + static_cast<size_t>(std::llround(f * (static_cast<double>(ep.p1) - 1 - ep.p0)));
+                t = p.t[k];
+            }
+            eq = p.v[k];
+        } else {
+            t = static_cast<int64_t>(std::llround(x));
+            auto it = std::upper_bound(p.episodes.begin(), p.episodes.end(), t, [](int64_t v, const EquityPath::Episode& q) { return v < q.t1; });
+            eq = it == p.episodes.begin() ? 0.0 : (it - 1)->eq1;
+        }
+        std::vector<std::string> lines{fmt_time(t, "%a %Y-%m-%d %H:%M"), "Equity " + money_str(eq)};
+        if (e >= 0) {
+            const EquityPath::Episode& ep = p.episodes[e];
+            int k = ev_trip_of(e);
+            const RoundTrip& tr = trips[k];
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "Trade %d: %s %d, %s to %s", k + 1, tr.side > 0 ? "long" : "short", tr.qty,
+                          fmt_time(ep.t0, "%H:%M").c_str(), fmt_time(ep.t1, "%m-%d %H:%M").c_str());
+            lines.push_back(buf);
+            lines.push_back("Open P&L here " + money_str(eq - ep.eq0) + "   worst " + money_str(ep.lo - ep.eq0) + "   best " +
+                            money_str(ep.hi - ep.eq0));
+            lines.push_back("Result " + money_str(ep.eq1 - ep.eq0) + "   (click to open it on the chart)");
+            P.dl->AddCircleFilled(ImVec2(o.x + mx, o.y + py(eq)), 3 * s, u32(text));
+        }
+        float tw = 0, lh = 15 * s;
+        for (auto& l : lines) tw = std::max(tw, text_w(l, kFont * s));
+        float bx = mx + 14 * s, by = b.y0 + 8 * s;
+        if (bx + tw + 12 * s > b.x1) bx = mx - 14 * s - tw - 12 * s;
+        P.round_rect(bx, by, tw + 12 * s, lh * lines.size() + 8 * s, 3 * s, {0.13f, 0.14f, 0.17f, 0.94f});
+        for (size_t i = 0; i < lines.size(); ++i) P.text(bx + 6 * s, by + 4 * s + lh * (i + 0.5f), lines[i], kFont * s, text);
+    }
+    if (p.truncated) P.text(b.x0 + 6 * s, b.y1 - 10 * s, "recording stopped early (too many minutes in position)", kFont * s, kSell);
+    ImGui::End();
+}
+
 // Price-axis easing: the fitted range jumps whenever a high or low scrolls in or out of view; the axis glides
 // there instead. It snaps on a new session, a timeframe change or the first frame.
 struct AxisAnim {
@@ -1029,6 +1393,142 @@ bool chart_animating() { return Z.on || Y.moving || g_pan_left != 0; }
 void chart_set_async(bool on) {
     g_async = on;
     if (on && !g_worker.on_done) g_worker.on_done = poke;  // a finished result redraws the chart
+}
+
+// ---------------------------------------------------------------- strategy plots
+// A strategy's recorded ctx:plot values (StratTrace) as indicator-like results: one on the price pane and one per
+// named pane, filled for the bars in view only. A value belongs to the chart bar holding the minute that closed its
+// strategy bar; on a finer chart it carries forward until the strategy's next bar, so lines stay joined.
+std::deque<ScriptDef> g_strat_defs;  // the results' definitions, rebuilt each frame
+
+void add_strategy_plots(long vis0, long vis1) {
+    g_strat_defs.clear();
+    const StratTrace* tr = nullptr;
+    const char* src = "";
+    if (g.auto_trade && g.strat.running() && !g.strat_trace.plots.empty()) tr = &g.strat_trace, src = "replay";
+    else if (g.bt_result.trace && !g.bt_result.trace->plots.empty()) tr = g.bt_result.trace.get(), src = "backtest";
+    const Series& s = g.s;
+    if (!g.strat_plots || !tr || s.n() == 0) return;
+    // panes in order of first appearance; "" (the price chart) always first
+    std::vector<std::string> panes{""};
+    std::vector<int> pane_of(tr->plots.size()), local(tr->plots.size());
+    for (size_t k = 0; k < tr->plots.size(); ++k) {
+        const std::string& name = tr->plots[k].pane;
+        auto it = std::find(panes.begin(), panes.end(), name);
+        pane_of[k] = static_cast<int>(it - panes.begin());
+        if (it == panes.end()) panes.push_back(name);
+    }
+    long a = std::max(0L, vis0 - 2), b = std::min(static_cast<long>(s.n()) - 1, vis1 + 2);
+    if (b < a) return;
+    long n = b - a + 1;
+    std::vector<std::shared_ptr<IndOutput>> outs;
+    for (size_t pi = 0; pi < panes.size(); ++pi) {
+        ScriptDef& d = g_strat_defs.emplace_back();
+        d.overlay = panes[pi].empty();
+        for (size_t k = 0; k < tr->plots.size(); ++k) {
+            if (pane_of[k] != static_cast<int>(pi)) continue;
+            const PlotDef& p = tr->plots[k];
+            local[k] = static_cast<int>(d.plots.size());
+            d.plots.push_back(p);
+            if (p.has_range) d.has_range = true, d.range_lo = p.range_lo, d.range_hi = p.range_hi;
+            d.levels.insert(d.levels.end(), p.levels.begin(), p.levels.end());
+        }
+        auto out = std::make_shared<IndOutput>();
+        out->x0 = s.x0 + a, out->n = n;
+        out->plots.assign(d.plots.size(), Vec(n, NAN));
+        outs.push_back(out);
+    }
+    // rows closed by now, from the last one before the view to the end of the view
+    const int64_t now = g.now(), t_lo = static_cast<int64_t>(s.t[a]);
+    const int64_t t_hi = b + 1 < static_cast<long>(s.n()) ? static_cast<int64_t>(s.t[b + 1]) : now;
+    auto bucket = [&](int64_t t) {  // series index of the bar holding minute t, relative to a
+        return static_cast<long>(std::upper_bound(s.t.begin(), s.t.end(), static_cast<double>(t)) - s.t.begin()) - 1 - a;
+    };
+    const std::vector<int32_t>& T = tr->t;
+    size_t r = static_cast<size_t>(std::lower_bound(T.begin(), T.end(), static_cast<int32_t>(t_lo)) - T.begin());
+    if (r > 0) --r;
+    for (; r < T.size() && T[r] < t_hi && T[r] + 1 <= now; ++r) {
+        long j = bucket(T[r]), jn = j + 1;
+        bool next_shown = r + 1 < T.size() && T[r + 1] + 1 <= now;
+        if (next_shown && tr->bar[r + 1] == tr->bar[r] + 1) jn = std::max(jn, bucket(T[r + 1]));
+        else if (!next_shown && (r + 1 >= T.size() || tr->bar[r + 1] == tr->bar[r] + 1))
+            jn = std::max(jn, n);  // the latest value shown: on to the forming bar
+        if (jn <= 0 || j >= n) continue;
+        for (size_t k = 0; k < tr->plots.size(); ++k) {
+            float v = tr->v[k][r];
+            if (!std::isfinite(v) || tr->plots[k].hold) continue;
+            Vec& col = outs[pane_of[k]]->plots[local[k]];
+            // lines run straight to the next bar's value; steps and histograms hold the value
+            float v1 = next_shown && jn > j + 1 && tr->plots[k].style == PlotDef::Line ? tr->v[k][r + 1] : NAN;
+            bool lerp = std::isfinite(v1) && tr->bar[r + 1] == tr->bar[r] + 1;
+            for (long jj = std::max(0L, j); jj < std::min(jn, n); ++jj)
+                col[jj] = lerp ? v + (v1 - v) * static_cast<double>(jj - j) / static_cast<double>(jn - j) : v;
+        }
+    }
+    // held plots: each value lasts until the plot's next value, a nil (INFINITY), or the latest bar shown
+    size_t r_end = r;  // rows [r_start, r_end) were in range
+    size_t r_start = static_cast<size_t>(std::lower_bound(T.begin(), T.end(), static_cast<int32_t>(t_lo)) - T.begin());
+    for (size_t k = 0; k < tr->plots.size(); ++k) {
+        if (!tr->plots[k].hold) continue;
+        const std::vector<float>& V = tr->v[k];
+        Vec& col = outs[pane_of[k]]->plots[local[k]];
+        long pj = 0;
+        float pv = NAN;
+        for (size_t q = r_start; q-- > 0 && r_start - q < 200000;)  // the value carried into the view
+            if (!std::isnan(V[q])) {
+                pv = V[q];
+                break;
+            }
+        for (size_t q = r_start; q < r_end; ++q) {
+            float v = V[q];
+            if (std::isnan(v)) continue;
+            long j = bucket(T[q]);
+            if (std::isfinite(pv))
+                for (long jj = std::max(0L, pj); jj < std::min(j, n); ++jj) col[jj] = pv;
+            pv = v, pj = std::max(0L, j);
+        }
+        if (std::isfinite(pv))
+            for (long jj = pj; jj < n; ++jj) col[jj] = pv;
+    }
+    auto mk = std::lower_bound(tr->marks.begin(), tr->marks.end(), static_cast<int32_t>(t_lo),
+                               [](const StratTrace::Mark& m, int32_t t) { return m.t < t; });
+    for (; mk != tr->marks.end() && mk->t < t_hi && mk->t + 1 <= now; ++mk) {
+        long j = bucket(mk->t);
+        if (j < 0 || j >= n) continue;
+        outs[pane_of[mk->plot]]->markers.push_back({j, mk->price, mk->up, local[mk->plot]});
+    }
+    if (tr->truncated && !g_strat_defs[0].plots.empty()) outs[0]->notes.push_back({"recording stopped early (too many bars)", 0});
+    for (size_t pi = 0; pi < panes.size(); ++pi) {
+        if (g_strat_defs[pi].plots.empty()) continue;
+        IndResult res;
+        res.uid = -1 - static_cast<int>(pi), res.def = &g_strat_defs[pi], res.out = outs[pi];
+        res.label = tr->name + (panes[pi].empty() ? "" : ": " + panes[pi]) + " (" + src + ")";
+        res.col = {0.88f, 0.88f, 0.9f, 1};
+        M.results.push_back(std::move(res));
+        int idx = static_cast<int>(M.results.size()) - 1;
+        if (panes[pi].empty()) {
+            M.overlays.push_back(idx);
+            continue;
+        }
+        const IndResult& rr = M.results.back();
+        PaneModel pm;
+        pm.price = false, pm.result = idx;
+        if (rr.def->has_range) {
+            pm.ymin = rr.def->range_lo, pm.ymax = rr.def->range_hi;
+        } else {
+            double lo = INFINITY, hi = -INFINITY;
+            for (const Vec& y : rr.out->plots) {
+                double p0, p1;
+                fit(p0, p1, {&y}, 0.0, rr.out->x0);
+                if (p0 != 0 || p1 != 1) lo = std::min(lo, p0), hi = std::max(hi, p1);
+            }
+            for (double lv : rr.def->levels) lo = std::min(lo, lv), hi = std::max(hi, lv);
+            if (!std::isfinite(lo)) lo = 0, hi = 1;
+            double pad = std::max((hi - lo) * 0.08, 1e-9);
+            pm.ymin = lo - pad, pm.ymax = hi + pad;
+        }
+        M.panes.push_back(pm);
+    }
 }
 
 void chart_prepare() {
@@ -1127,5 +1627,6 @@ void chart_prepare() {
         }
         M.panes.push_back(pm);
     }
+    add_strategy_plots(vis0, vis1);
 }
 

@@ -8,7 +8,7 @@
 #include "civil.h"
 
 void Broker::reset() {
-    pos = 0, avg = 0, pos_since = 0, realized = 0, fees = 0, open_fees_ = 0;
+    pos = 0, avg = 0, pos_since = 0, realized = 0, fees = 0, open_fees_ = 0, open_risk_ = 0;
     orders.clear(), fills.clear(), trips.clear(), log.clear();
     next_id_ = 1, next_oco_ = 1;
 }
@@ -100,8 +100,12 @@ void Broker::fill(const Order& o, double price, int64_t time, const char* why) {
     double fee = rate * qty;
     fees += fee;
     int signed_qty = o.side * qty;
+    // 1 R per contract for entries: the script's risk, else the attached stop's distance; unknown (< 0) if
+    // any entry of the position has neither
+    const double rk = o.risk_pts > 0 ? o.risk_pts : o.stop_pts > 0 ? o.stop_pts : -1;
     if (pos == 0 || (pos > 0) == (signed_qty > 0)) {  // open or add
-        if (pos == 0) pos_since = time, open_fees_ = 0;
+        if (pos == 0) pos_since = time, open_fees_ = 0, open_risk_ = rk;
+        else open_risk_ = open_risk_ < 0 || rk < 0 ? -1 : (open_risk_ * std::abs(pos) + rk * qty) / (std::abs(pos) + qty);
         avg = (avg * std::abs(pos) + price * qty) / (std::abs(pos) + qty);
         pos += signed_qty;
         open_fees_ += fee;
@@ -111,13 +115,14 @@ void Broker::fill(const Order& o, double price, int64_t time, const char* why) {
         realized += pnl;
         double share = open_fees_ * closing / std::abs(pos);  // entry fees of the closed part
         open_fees_ -= share;
-        trips.push_back({pos_since, time, pos > 0 ? 1 : -1, closing, avg, price,
-                         pnl - share - rate * closing, share + rate * closing});
+        const double net = pnl - share - rate * closing, risk = std::max(0.0, open_risk_);
+        trips.push_back({pos_since, time, pos > 0 ? 1 : -1, closing, avg, price, net, share + rate * closing, risk,
+                         risk > 0 ? net / (risk * mult * closing) : 0});
         pos += o.side * closing;
         int rest = qty - closing;
         if (pos == 0) avg = 0;
         if (rest > 0) {  // flipped: the remainder opens a new position
-            pos = o.side * rest, avg = price, pos_since = time, open_fees_ = rate * rest;
+            pos = o.side * rest, avg = price, pos_since = time, open_fees_ = rate * rest, open_risk_ = rk;
         }
     }
     if (o.managed && o.reduce_only)  // this protective order is done: don't count it when resizing the others

@@ -10,6 +10,11 @@ return strategy {
   description = "Buys the close when RSI(2) < threshold; sells the first close above the 5-session average.",
   timeframe = 1,
   warmup_days = 30,
+  plots = {  -- updated at 15:58 each session, held until the next
+    { "5-session average", hold = true, continuous = true, color = "#ffb74d" },
+    { "RSI(2)", hold = true, pane = "RSI(2)", range = { 0, 100 }, color = "#4fc3f7" },
+    { "threshold", style = "step", pane = "RSI(2)", color = "#ef5350", alpha = 0.6 },
+  },
   params = {
     { "threshold", 10, min = 1, max = 50, label = "RSI(2) below" },
     { "qty", 1, min = 1, max = 50 },
@@ -43,6 +48,9 @@ return strategy {
     local gg, ll = (v.g + math.max(d, 0)) / 2, (v.l + math.max(-d, 0)) / 2
     local rsi = ll == 0 and 100 or 100 - 100 / (1 + gg / ll)
     local oversold = rsi < p.threshold
+    ctx:plot("RSI(2)", rsi)
+    ctx:plot("threshold", p.threshold)
+    if n >= 4 then ctx:plot("5-session average", (c[n] + c[n - 1] + c[n - 2] + c[n - 3] + px) / 5) end
     local pos = ctx:position()
     if pos == 0 then
       if oversold then

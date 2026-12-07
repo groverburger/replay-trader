@@ -9,6 +9,11 @@ return strategy {
   description = "Above the 200-session average: buy a 7-session closing low, sell a 7-session closing high.",
   timeframe = 1,
   warmup_days = 320,
+  plots = {  -- updated at 15:58 each session, held until the next
+    { "lowest close", hold = true, continuous = true, color = "#26a69a" },
+    { "highest close", hold = true, continuous = true, color = "#ef5350" },
+    { "trend average", hold = true, continuous = true, color = "#ba68c8" },
+  },
   params = {
     { "n", 7, min = 3, max = 30, label = "Lookback (sessions)" },
     { "trend", 200, min = 0, max = 400, label = "Trend SMA (0 = off)" },
@@ -33,11 +38,16 @@ return strategy {
     for k = n - p.n + 2, n do lo, hi = math.min(lo, c[k]), math.max(hi, c[k]) end
     local pos = ctx:position()
     local enter = px <= lo
-    if enter and p.trend > 0 then
+    local avg
+    if p.trend > 0 then
       local s = px
       for k = n - p.trend + 2, n do s = s + c[k] end
-      enter = px > s / p.trend
+      avg = s / p.trend
+      enter = enter and px > avg
     end
+    ctx:plot("lowest close", lo)
+    ctx:plot("highest close", hi)
+    if avg then ctx:plot("trend average", avg) end
     if pos == 0 and enter then ctx:buy(p.qty, { slippage = p.slip })
     elseif pos > 0 and px >= hi and not enter then ctx:sell(pos, { slippage = p.slip }) end
   end,

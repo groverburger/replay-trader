@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -13,6 +14,42 @@
 #include "broker.h"
 #include "market.h"
 #include "script.h"
+
+// What a strategy drew with ctx:plot / ctx:marker, one row per strategy bar it plotted on. Values are in traded
+// prices (continuous plots have the roll adjustment added back when recorded), so they line up with the chart.
+struct StratTrace {
+    std::string name;                    // the strategy's name
+    std::vector<PlotDef> plots;          // its plots, copied when it started
+    std::vector<int32_t> t;              // per row: start time of the minute that closed the strategy bar
+    std::vector<int32_t> bar;            // per row: strategy bar number (consecutive rows join up on finer charts)
+    std::vector<std::vector<float>> v;   // per plot, per row (NaN: no value)
+    struct Mark {
+        int32_t t;
+        float price;
+        int16_t plot;
+        bool up;
+    };
+    std::vector<Mark> marks;
+    bool truncated = false;              // stopped recording at the size limit
+    void reset(const std::string& strategy, const std::vector<PlotDef>& p);
+};
+
+// A backtest's equity marked to market at each minute's close while a position is open: the inside of each trade.
+// Equity is cumulative $ after commission (realized - fees + open P&L), starting at 0.
+struct EquityPath {
+    std::vector<int32_t> t;              // minute (New York) the value was taken at the end of
+    std::vector<float> v;
+    struct Episode {                     // flat -> position -> flat: points [p0, p1), from t0 to t1
+        uint32_t p0, p1;
+        int32_t t0, t1;
+        float eq0, eq1;                  // equity before and after
+        float lo, hi;                    // lowest and highest equity inside
+    };
+    std::vector<Episode> episodes;
+    int64_t from = 0, to = 0;            // the test's span
+    bool truncated = false;
+    int episode_of(int64_t t) const;     // the episode spanning time t, or -1
+};
 
 class StrategyRun {
 public:
@@ -25,6 +62,8 @@ public:
     // After the broker has processed minute i: fills, then on_day / on_bar when a strategy bar closed.
     void after_minute(size_t i);
     void stop();
+    // Records ctx:plot / ctx:marker into `tr` (reset at the next start), or nothing with nullptr.
+    void set_trace(StratTrace* tr) { trace_ = tr; }
     bool running() const { return ref_ != -2 && error_.empty(); }
     const std::string& error() const { return error_; }
     const std::string& name() const { return name_; }
@@ -46,6 +85,8 @@ public:
     int open_next(lua_State* L);
     int bar_end(lua_State* L);
     int roll_adj(lua_State* L);
+    int plot(lua_State* L);
+    int marker(lua_State* L);
 
 private:
     bool call(const char* fn, int nargs);  // def[fn](ctx, p, ...) with nargs extra values on the stack
@@ -63,6 +104,9 @@ private:
     int64_t trade_from_ = INT64_MIN;
     int tf_ = 1;
     std::vector<std::string>* log_ = nullptr;
+    StratTrace* trace_ = nullptr;
+    int plot_index(lua_State* L, int arg);
+    size_t trace_row();                // the row for the current strategy bar (made if needed); SIZE_MAX: full
     std::string error_, name_;
 };
 
@@ -70,12 +114,19 @@ struct BacktestStats {
     int trades = 0, wins = 0, days = 0, max_consec_losses = 0;
     double net = 0, gross_win = 0, gross_loss = 0, fees = 0, max_dd = 0, largest_win = 0, largest_loss = 0;
     double sharpe = 0, avg_minutes = 0, pct_days_up = 0;
+    // In R (trades whose entry had a risk: opts.risk or a stop_loss; see RoundTrip::r). r_trades = 0: none did.
+    int r_trades = 0, r_wins = 0;
+    double r_total = 0, r_win = 0, r_loss = 0, r_best = 0, r_worst = 0, r_max_dd = 0;
+    double r_sharpe = 0;         // daily, on R per day (scale-free across price levels)
+    double r_beyond2 = 0;        // % of trades that lost more than 2 R
 };
 
 struct BacktestResult {
     std::string error, summary;
     std::vector<RoundTrip> trips;
     std::vector<double> equity;    // cumulative $ after each trade
+    std::shared_ptr<const EquityPath> path;  // equity inside the trades
+    std::shared_ptr<const StratTrace> trace; // the strategy's plots
     std::vector<std::string> log;
     BacktestStats stats;
     int64_t from = 0, to = 0;      // New York minutes actually covered

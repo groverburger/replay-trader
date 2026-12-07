@@ -34,6 +34,9 @@ struct Order {
     // the rest). No OCO groups: a filled stop flattens, which cancels the rest; a filled target shrinks the stop.
     bool managed = false;
     double target2_pts = 0, t1_frac = 1;
+    // Risk per contract in points for the position this order opens or adds to, the yardstick for results
+    // in R (0 = the stop_pts bracket's distance, if any). Scripts set it with opts.risk.
+    double risk_pts = 0;
 };
 
 struct Fill {
@@ -49,6 +52,8 @@ struct RoundTrip {
     int side, qty;
     double p_in, p_out, pnl;   // pnl in $ after commission
     double fee = 0;            // commission paid on this trade (its share of the entry fees, plus the exit)
+    double risk_pts = 0;       // risk per contract at entry in points (1 R); 0 = not known
+    double r = 0;              // the result in R: pnl / (risk_pts x $ per point x qty); 0 if the risk isn't known
 };
 
 // Historical all-in $/side (CME non-member exchange fee + NFA + a $0.85 / $0.25 discount-broker commission),
@@ -101,5 +106,6 @@ struct Broker {
   private:
     int next_id_ = 1, next_oco_ = 1;
     double open_fees_ = 0;      // commission paid on the currently open position's entries
+    double open_risk_ = 0;      // the open position's risk per contract in points (qty-weighted); < 0 = unknown
     void fill(const Order& o, double price, int64_t time, const char* why);
 };

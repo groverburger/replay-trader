@@ -352,14 +352,15 @@ function __make_ctx(core)
 
   -- orders. opts: limit=price | stop=price (else market), stop_loss=points, take_profit=points (a bracket
   -- attached when the entry fills), slippage=points (market orders), fill="close" (market orders: fill at
-  -- the signal bar's close, as LEAN backtests do, instead of the next minute's open). Returns the order id,
-  -- or nil during warm-up. Orders fill from the next minute on.
+  -- the signal bar's close, as LEAN backtests do, instead of the next minute's open), risk=points (1 R per
+  -- contract for results in R; default: the stop_loss distance). Returns the order id, or nil during
+  -- warm-up. Orders fill from the next minute on.
   local function submit(side, qty, opts)
     opts = opts or {}
     local kind, price = "market", 0
     if opts.limit then kind, price = "limit", opts.limit elseif opts.stop then kind, price = "stop", opts.stop end
     return core.submit(side, qty or 1, kind, price, opts.stop_loss or 0, opts.take_profit or 0,
-                       opts.fill == "close", opts.slippage)
+                       opts.fill == "close", opts.slippage, opts.risk)
   end
   function ctx:buy(qty, opts) return submit(1, qty, opts) end
   function ctx:sell(qty, opts) return submit(-1, qty, opts) end
@@ -381,6 +382,11 @@ function __make_ctx(core)
     for _, o in ipairs(core.orders()) do if o.protective and o.type == "limit" then return o end end
   end
   function ctx:round_tick(p) return floor(p / 0.25 + 0.5) * 0.25 end
+
+  -- drawing on the chart (the strategy's `plots`): a value at the bar that just closed, and a triangle
+  -- ("up" below the price, "down" above it). Shown for backtests and while the strategy trades the replay.
+  function ctx:plot(name, value) core.plot(name, value) end
+  function ctx:marker(price, dir, plot) core.marker(price, dir, plot) end
 
   function ctx:log(...)
     local parts = {}

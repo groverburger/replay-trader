@@ -31,6 +31,14 @@ struct PlotDef {
     Rgba color{1, 1, 1, 1};
     float alpha = 1, width = 1.4f;
     bool color_by_bar = false;         // histogram coloured by the bar's direction
+    // strategies' plots (ctx:plot): which pane ("" = the price chart; plots naming the same pane share it),
+    // whether values are in continuous prices (the bar's roll adjustment is added back when recorded), and the
+    // pane's fixed range and reference levels (from any of its plots)
+    std::string pane;
+    bool continuous = false, has_range = false;
+    bool hold = false;                 // the value carries forward until the plot's next value (or a nil)
+    double range_lo = 0, range_hi = 1;
+    std::vector<double> levels;
 };
 
 struct FillDef {

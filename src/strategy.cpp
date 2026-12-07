@@ -55,7 +55,8 @@ bool StrategyRun::start(lua_State* L, const ScriptDef& def, const Params& p, Bro
         {"modify", bound<&StrategyRun::modify>},        {"orders", bound<&StrategyRun::orders>},
         {"log", bound<&StrategyRun::log>},              {"point_value", bound<&StrategyRun::point_value>},
         {"trading", bound<&StrategyRun::is_trading>},   {"open_next", bound<&StrategyRun::open_next>},
-        {"bar_end", bound<&StrategyRun::bar_end>},      {"adj", bound<&StrategyRun::roll_adj>}};
+        {"bar_end", bound<&StrategyRun::bar_end>},      {"adj", bound<&StrategyRun::roll_adj>},
+        {"plot", bound<&StrategyRun::plot>},            {"marker", bound<&StrategyRun::marker>}};
     for (auto& [name, fn] : fns) {
         lua_pushlightuserdata(L, this);
         lua_pushcclosure(L, fn, 1);
@@ -83,6 +84,7 @@ bool StrategyRun::start(lua_State* L, const ScriptDef& def, const Params& p, Bro
     }
     session_ = session_of(m->t[at]);
     fills_seen_ = broker->fills.size();
+    if (trace_) trace_->reset(def.name, def.plots);
     if (!call("init", 0) || !call("on_day", 0)) return false;
     return true;
 }
@@ -192,6 +194,76 @@ void StrategyRun::after_minute(size_t i) {
     if (!ok) fail(err);
 }
 
+// ---------------------------------------------------------------- plots
+namespace {
+constexpr size_t kMaxTraceRows = 12'000'000, kMaxTraceMarks = 2'000'000;  // about 50-150 MB at most
+constexpr size_t kMaxPathPoints = 30'000'000;
+}  // namespace
+
+void StratTrace::reset(const std::string& strategy, const std::vector<PlotDef>& p) {
+    name = strategy, plots = p;
+    t.clear(), bar.clear(), marks.clear(), truncated = false;
+    v.assign(plots.size(), {});
+}
+
+int EquityPath::episode_of(int64_t time) const {
+    auto it = std::upper_bound(episodes.begin(), episodes.end(), time, [](int64_t x, const Episode& e) { return x < e.t0; });
+    if (it == episodes.begin()) return -1;
+    --it;
+    return time <= it->t1 ? static_cast<int>(it - episodes.begin()) : -1;
+}
+
+int StrategyRun::plot_index(lua_State* L, int arg) {
+    const char* name = luaL_checkstring(L, arg);
+    if (trace_)
+        for (size_t k = 0; k < trace_->plots.size(); ++k)
+            if (trace_->plots[k].name == name) return static_cast<int>(k);
+    if (trace_) luaL_error(L, "no plot named '%s' (declare it in the strategy's plots)", name);
+    return -1;
+}
+
+size_t StrategyRun::trace_row() {
+    StratTrace& tr = *trace_;
+    int32_t bar = static_cast<int32_t>(done_);
+    if (!tr.bar.empty() && tr.bar.back() == bar) return tr.bar.size() - 1;
+    if (tr.t.size() >= kMaxTraceRows) {
+        if (!tr.truncated && log_) log_->push_back(name_ + ": plots stop here (too many bars recorded)");
+        tr.truncated = true;
+        return SIZE_MAX;
+    }
+    tr.t.push_back(static_cast<int32_t>(m_->t[i_]));
+    tr.bar.push_back(bar);
+    for (auto& col : tr.v) col.push_back(NAN);
+    return tr.t.size() - 1;
+}
+
+// ctx:plot(name, value): the value at the strategy bar that just closed (nil: none).
+int StrategyRun::plot(lua_State* L) {
+    int k = plot_index(L, 1);
+    if (k < 0) return 0;
+    bool none = lua_isnoneornil(L, 2);
+    if (none && !trace_->plots[k].hold) return 0;
+    double v = none ? INFINITY : luaL_checknumber(L, 2);  // held plots: INFINITY ends the held value
+    size_t r = trace_row();
+    if (r == SIZE_MAX) return 0;
+    if (none) return trace_->v[k][r] = INFINITY, 0;
+    if (trace_->plots[k].continuous) v += m_->adj[i_];
+    trace_->v[k][r] = static_cast<float>(v);
+    return 0;
+}
+
+// ctx:marker(price, "up" | "down", plot): a triangle at the strategy bar that just closed.
+int StrategyRun::marker(lua_State* L) {
+    double price = luaL_checknumber(L, 1);
+    std::string dir = luaL_checkstring(L, 2);
+    int k = plot_index(L, 3);
+    if (k < 0) return 0;
+    if (trace_->marks.size() >= kMaxTraceMarks) return trace_->truncated = true, 0;
+    if (trace_->plots[k].continuous) price += m_->adj[i_];
+    trace_->marks.push_back({static_cast<int32_t>(m_->t[i_]), static_cast<float>(price), static_cast<int16_t>(k), dir == "up"});
+    return 0;
+}
+
 // ---------------------------------------------------------------- bindings
 int StrategyRun::get_bar(lua_State* L) {
     long k = static_cast<long>(luaL_checkinteger(L, -2)), f = static_cast<long>(luaL_checkinteger(L, -1));
@@ -251,7 +323,7 @@ int StrategyRun::submit(lua_State* L) {
     std::string kind = luaL_checkstring(L, 3);
     double price = luaL_optnumber(L, 4, 0), sl = luaL_optnumber(L, 5, 0), tp = luaL_optnumber(L, 6, 0);
     bool at_close = lua_toboolean(L, 7);
-    double slip = luaL_optnumber(L, 8, -1);
+    double slip = luaL_optnumber(L, 8, -1), risk = luaL_optnumber(L, 9, 0);
     if (qty <= 0) return luaL_error(L, "order quantity must be at least 1");
     if (!trading()) return lua_pushnil(L), 1;  // warm-up: no orders yet
     Order o;
@@ -261,7 +333,7 @@ int StrategyRun::submit(lua_State* L) {
         if (!(price > 0)) return luaL_error(L, "%s order needs a price", kind.c_str());
         o.price = std::round(price / kTick) * kTick;
     }
-    o.stop_pts = std::max(0.0, sl), o.target_pts = std::max(0.0, tp);
+    o.stop_pts = std::max(0.0, sl), o.target_pts = std::max(0.0, tp), o.risk_pts = std::max(0.0, risk);
     if (at_close && o.type == OrderType::Market) {  // LEAN-style: at the signal bar's close, plus slippage
         double s = slip >= 0 ? slip : b_->slip_ticks * kTick;
         int64_t when = m_->t[i_] + 1;  // the bar's end, even when its last minute had no trades
@@ -383,7 +455,10 @@ void Backtest::run(ScriptDef def, Params p, const Market* m, int64_t from, int64
     }
     Agg agg;
     if (def.timeframe > 1) agg.build(*m, def.timeframe);
+    auto trace = std::make_shared<StratTrace>();
+    auto path = std::make_shared<EquityPath>();
     StrategyRun run;
+    run.set_trace(trace.get());
     if (!run.start(L, def, p, &b, m, def.timeframe > 1 ? &agg : nullptr, iw, &r.log, from)) {
         r.error = run.error();
         return finish();
@@ -391,6 +466,66 @@ void Backtest::run(ScriptDef def, Params p, const Market* m, int64_t from, int64
     for (size_t k = iw + 1; k <= i0 && k < m->size() && run.running() && !cancel_; ++k) run.after_minute(k);  // warm-up
     size_t i = i0 + 1;
     int gaps = 0;
+    // equity inside trades: a point when a position opens (its first fill, at the equity before), then at each
+    // minute's close until it is flat again
+    EquityPath& P = *path;
+    auto closed_eq = [&] { return b.realized - b.fees; };
+    double eq_before = 0;
+    bool in_pos = false;
+    size_t trips_seen = 0;
+    int64_t since = 0;               // pos_since of the open episode
+    auto open_episode = [&](int64_t t0, float e) {
+        P.episodes.push_back({static_cast<uint32_t>(P.t.size()), 0, static_cast<int32_t>(t0), 0, e, e, e, e});
+        P.t.push_back(static_cast<int32_t>(t0)), P.v.push_back(e);
+    };
+    auto point = [&](int64_t t, float e) {
+        P.t.push_back(static_cast<int32_t>(t)), P.v.push_back(e);
+        EquityPath::Episode& ep = P.episodes.back();
+        ep.lo = std::min(ep.lo, e), ep.hi = std::max(ep.hi, e);
+    };
+    auto close_episode = [&](int64_t t, float e) {
+        EquityPath::Episode& ep = P.episodes.back();
+        ep.p1 = static_cast<uint32_t>(P.t.size()), ep.t1 = static_cast<int32_t>(t), ep.eq1 = e;
+    };
+    auto record = [&](size_t k) {
+        if (P.truncated) return;
+        if (P.t.size() >= kMaxPathPoints) {
+            P.truncated = true;
+            r.log.push_back("equity inside trades: stopped recording (too many minutes in position)");
+            return;
+        }
+        int64_t t = m->t[k] + 1;
+        bool traded = b.trips.size() > trips_seen;
+        if (!in_pos && b.pos == 0) {
+            if (traded) {  // in and out within the minute
+                open_episode(std::min(b.trips[trips_seen].t_in, t), static_cast<float>(eq_before));
+                float e = static_cast<float>(closed_eq());
+                point(t, e);
+                close_episode(t, e);
+            }
+            trips_seen = b.trips.size();
+            eq_before = closed_eq();
+            return;
+        }
+        float e = static_cast<float>(closed_eq() + b.unrealized(m->c[k]));
+        if (!in_pos) {  // opened during minute k
+            in_pos = true, since = b.pos_since;
+            open_episode(b.pos_since, static_cast<float>(eq_before));
+        } else if (b.pos != 0 && b.pos_since != since) {  // closed and reopened, or flipped, within the minute
+            float mid = static_cast<float>(closed_eq());
+            point(t, mid);
+            close_episode(t, mid);
+            open_episode(t, mid);
+            since = b.pos_since;
+        }
+        point(t, e);
+        if (b.pos == 0) {
+            in_pos = false;
+            close_episode(t, e);
+            eq_before = closed_eq();
+        }
+        trips_seen = b.trips.size();
+    };
     for (; i < i1 && !cancel_; ++i) {
         int64_t gap_from = m->t[i - 1] + 1, gap_to = m->t[i];
         bool usual = gap_from % 1440 == 17 * 60 && gap_to % 1440 == 18 * 60;  // the daily break, weekends
@@ -401,6 +536,7 @@ void Backtest::run(ScriptDef def, Params p, const Market* m, int64_t from, int64
         if (d != 0) b.roll(d, m->t[i]);
         b.on_bar(*m, i);
         run.after_minute(i);
+        record(i);
         if (!run.running()) break;
         if ((i & 4095) == 0) {
             progress_ = static_cast<double>(i - i0) / static_cast<double>(i1 - i0);
@@ -418,9 +554,17 @@ void Backtest::run(ScriptDef def, Params p, const Market* m, int64_t from, int64
         float d = m->adj[i] - m->adj[i - 1];
         if (d != 0) b.roll(d, m->t[i]);
         b.on_bar(*m, i);
+        record(i);
         r.log.push_back("open position closed at the end of the test");
     }
+    if (in_pos && !P.episodes.empty()) {  // still open (no data after the test): end the episode where it is
+        EquityPath::Episode& ep = P.episodes.back();
+        ep.p1 = static_cast<uint32_t>(P.t.size()), ep.t1 = P.t.back(), ep.eq1 = P.v.back();
+    }
     r.from = m->t[i0], r.to = m->t[std::min(i, m->size() - 1)];
+    P.from = r.from, P.to = r.to;
+    r.path = path;
+    if (!def.plots.empty()) r.trace = trace;
     r.trips = b.trips;
     double eq = 0;
     for (const RoundTrip& t : r.trips) r.equity.push_back(eq += t.pnl);
@@ -434,8 +578,18 @@ BacktestStats compute_stats(const std::vector<RoundTrip>& trips, const Market& m
     BacktestStats s;
     double eq = 0, peak = 0, minutes = 0;
     int consec = 0;
-    std::map<int64_t, double> daily;
+    std::map<int64_t, double> daily, daily_r;
+    double req = 0, rpeak = 0;
+    int beyond2 = 0;
     for (const RoundTrip& t : trips) {
+        if (t.risk_pts > 0) {
+            ++s.r_trades, s.r_total += t.r;
+            if (t.r > 0) ++s.r_wins, s.r_win += t.r;
+            else s.r_loss += t.r;
+            s.r_best = std::max(s.r_best, t.r), s.r_worst = std::min(s.r_worst, t.r), beyond2 += t.r < -2;
+            req += t.r, rpeak = std::max(rpeak, req), s.r_max_dd = std::max(s.r_max_dd, rpeak - req);
+            daily_r[session_of(t.t_out)] += t.r;
+        }
         ++s.trades;
         s.net += t.pnl;
         if (t.pnl > 0) ++s.wins, s.gross_win += t.pnl, consec = 0;
@@ -447,7 +601,7 @@ BacktestStats compute_stats(const std::vector<RoundTrip>& trips, const Market& m
     }
     s.avg_minutes = s.trades ? minutes / s.trades : 0;
     // every session in the range counts, with 0 on days without trades
-    std::vector<double> days;
+    std::vector<double> days, days_r;
     int64_t last = INT64_MIN;
     for (size_t i = i0; i < i1 && i < m.size(); ++i) {
         int64_t d = session_of(m.t[i]);
@@ -455,15 +609,25 @@ BacktestStats compute_stats(const std::vector<RoundTrip>& trips, const Market& m
         last = d;
         auto it = daily.find(d);
         days.push_back(it == daily.end() ? 0.0 : it->second);
+        auto ir = daily_r.find(d);
+        days_r.push_back(ir == daily_r.end() ? 0.0 : ir->second);
     }
     s.days = static_cast<int>(days.size());
-    if (days.size() > 1) {
+    auto sharpe = [](const std::vector<double>& v) {
+        if (v.size() < 2) return 0.0;
         double mean = 0, var = 0;
-        for (double v : days) mean += v;
-        mean /= days.size();
-        for (double v : days) var += (v - mean) * (v - mean);
-        double sd = std::sqrt(var / (days.size() - 1));
-        s.sharpe = sd > 0 ? mean / sd * std::sqrt(252.0) : 0;
+        for (double x : v) mean += x;
+        mean /= v.size();
+        for (double x : v) var += (x - mean) * (x - mean);
+        double sd = std::sqrt(var / (v.size() - 1));
+        return sd > 0 ? mean / sd * std::sqrt(252.0) : 0.0;
+    };
+    s.sharpe = sharpe(days);
+    if (s.r_trades) {
+        s.r_sharpe = sharpe(days_r);
+        int losses = s.r_trades - s.r_wins;
+        s.r_win = s.r_wins ? s.r_win / s.r_wins : 0, s.r_loss = losses ? s.r_loss / losses : 0;
+        s.r_beyond2 = 100.0 * beyond2 / s.r_trades;
     }
     int up = 0;
     for (auto& [d, v] : daily) up += v > 0;
@@ -474,9 +638,12 @@ BacktestStats compute_stats(const std::vector<RoundTrip>& trips, const Market& m
 bool export_trips_csv(const fs::path& path, const std::vector<RoundTrip>& trips) {
     std::FILE* f = open_file(path, "w");
     if (!f) return false;
-    std::fprintf(f, "entry_time,exit_time,side,qty,entry,exit,pnl_usd,fee_usd\n");
-    for (const RoundTrip& r : trips)
-        std::fprintf(f, "%s,%s,%s,%d,%.2f,%.2f,%.2f,%.2f\n", clock(r.t_in).c_str(), clock(r.t_out).c_str(),
+    std::fprintf(f, "entry_time,exit_time,side,qty,entry,exit,pnl_usd,fee_usd,risk_pts,r\n");
+    for (const RoundTrip& r : trips) {
+        std::fprintf(f, "%s,%s,%s,%d,%.2f,%.2f,%.2f,%.2f,", clock(r.t_in).c_str(), clock(r.t_out).c_str(),
                      r.side > 0 ? "long" : "short", r.qty, r.p_in, r.p_out, r.pnl, r.fee);
+        if (r.risk_pts > 0) std::fprintf(f, "%.4f,%.4f\n", r.risk_pts, r.r);
+        else std::fprintf(f, ",\n");
+    }
     return std::fclose(f) == 0;
 }

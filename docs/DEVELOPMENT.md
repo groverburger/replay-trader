@@ -74,6 +74,13 @@ permanent count hook would make Lua 5.4 dispatch every instruction through the h
 - **Live strategies** share that Lua state and run on the replay's broker.
 - **Backtests** load the strategy into their own Lua state on a worker thread and run it on a private broker
   over the shared, read-only market. That takes about 0.05–0.3 s per year of 1-minute data.
+- **What strategies draw** (`ctx:plot`, `ctx:marker`) is recorded into a `StratTrace`, one row per strategy
+  bar plotted on, with values in traded prices. The live run's trace is `g.strat_trace`, a backtest's is in
+  `BacktestResult::trace`. Each frame, `add_strategy_plots` (`src/chart.cpp`) turns the rows in view into
+  indicator-style results for the chart's timeframe, so they draw, fit and show in the legend like indicators.
+- **Equity inside trades:** backtests also record an `EquityPath`, the equity marked to market at each minute's
+  close while a position is open, split into episodes (flat to flat). `equity_window` draws it with one column
+  per device pixel (first, low, high and last value), so a 16-year test draws as fast as one trade.
 
 Backtests can run on `qc_roll_schedule(m)` (`src/datafeed.cpp`), a copy of the market that rolls on
 QuantConnect's schedule. That schedule was determined empirically by comparing against QuantConnect backtests; the
@@ -126,7 +133,7 @@ current cache produces.
 | `--screenshot out.bmp` | Render off-screen on the CPU and exit: no window or GPU needed (`RT_UI_SCALE=2` for Retina size, `RT_SHOT_SIZE=850x500` for another size). It downloads first if there's a key |
 | `--demo` | Start with a few indicators and a bracketed trade. `RT_SHOT_INDS=macd,pivots` picks other indicators (script ids, user scripts included); `RT_SHOT_ADVANCE=300` replays that many minutes first (default 70) and `RT_SHOT_AFTER=5` that many after the demo's entry (default 25). `RT_SHOT_AUTOTRADE=1` ticks Auto-trade on indicators that trade and only replays |
 | `--show-setup` | With `--screenshot`, render the data screen instead |
-| `--show-strategy` | The opening range breakout trading the replay, with a 2025 backtest and the sidebar scrolled to the Strategy panel (`docs/strategy.png`). `RT_SHOT_TRADE=7` jumps to the backtest's seventh trade; `RT_SHOT_ZOOM=10` then widens the view tenfold |
+| `--show-strategy` | The opening range breakout trading the replay, with a 2025 backtest and the sidebar scrolled to the Strategy panel (`docs/strategy.png`). `RT_SHOT_TRADE=7` jumps to the backtest's seventh trade; `RT_SHOT_ZOOM=10` then widens the view tenfold. Others: `RT_SHOT_STRAT=ema_trend` (strategy id), `RT_SHOT_FROM` / `RT_SHOT_TO` (backtest dates), `RT_SHOT_INDS` (indicators; empty for none), `RT_SHOT_NOAUTO=1` (don't trade the replay), `RT_SHOT_TF=6` (timeframe index; 6 is daily), `RT_SHOT_EQ=1` (open the equity window) and `RT_SHOT_EQMODE=1` (its trade axis) |
 | `--from YYYY-MM-DD` | Download only from that day (for testing the downloader) |
 | `--data file.bin` | Load a file in the `NQ1M0001` format instead of the cache (`tools/export_bars.py`, CI's `tools/make_test_data.py`) |
 | `--list-rolls` | Print the cached market's roll points and exit |

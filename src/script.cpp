@@ -253,6 +253,21 @@ void read_plots(lua_State* L, int t, ScriptDef& d) {
             p.alpha = static_cast<float>(get_num(L, e, "alpha", 1.0));
             p.width = static_cast<float>(get_num(L, e, "width", 1.4));
             p.color_by_bar = get_str(L, e, "color_by") == "bar";
+            p.pane = get_str(L, e, "pane");
+            p.continuous = get_bool(L, e, "continuous", false);
+            p.hold = get_bool(L, e, "hold", p.style == PlotDef::Step);
+            lua_getfield(L, e, "range");
+            if (lua_istable(L, -1)) {
+                lua_rawgeti(L, -1, 1), lua_rawgeti(L, -2, 2);
+                if (lua_isnumber(L, -2) && lua_isnumber(L, -1))
+                    p.has_range = true, p.range_lo = lua_tonumber(L, -2), p.range_hi = lua_tonumber(L, -1);
+                lua_pop(L, 2);
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, e, "levels");
+            if (lua_istable(L, -1))
+                for (lua_Integer k = 1; lua_rawgeti(L, -1, k) == LUA_TNUMBER; ++k) p.levels.push_back(lua_tonumber(L, -1)), lua_pop(L, 1);
+            lua_settop(L, e);
             d.plots.push_back(p);
             lua_pop(L, 1);
         }

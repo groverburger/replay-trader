@@ -433,6 +433,7 @@ bool start_strategy() {
     const Agg* a = d->timeframe > 1 ? &g.agg_for(d->timeframe) : nullptr;
     // warm-up: the strategy sees its history up to the cursor, then trades from the next minute
     size_t begin = d->warmup_days > 0 ? g.m.index_before(g.m.t[g.cursor] - static_cast<int64_t>(d->warmup_days) * 1440) : g.cursor;
+    g.strat.set_trace(&g.strat_trace);
     bool ok = g.strat.start(g_scripts.L, *d, g.strat_params, &g.broker, &g.m, a, begin, &g.broker.log, g.m.t[g.cursor] + 1);
     for (size_t k = begin + 1; ok && k <= g.cursor && g.strat.running(); ++k) g.strat.after_minute(k);
     if (!ok || !g.strat.running()) {

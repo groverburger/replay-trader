@@ -138,6 +138,14 @@ A strategy trades the paper account automatically. It runs in two modes:
   equity curve and a CSV of the trades. The trades are drawn on the chart (entry triangle, a line to the exit,
   green for a gain and red for a loss). Click a trade in the list, use Prev / Next, or press `[` / `]` to
   jump to it: this starts a new replay session revealed to the end of that trading day, framed on the trade.
+  **Equity inside trades** (or a click on the small equity curve) opens a window with the equity marked to
+  market at every minute's close while a position is open:
+  - **Time** puts the whole test on a time axis.
+  - **Trades** gives each trade the same width, with its minutes spread evenly (closed hours take no room).
+  - Wheel zooms, drag pans, and double-click fits.
+  - Hovering shows the equity, the trade, and its open, worst and best P&L.
+  - Clicking a trade opens it on the chart. With "Zoom to the selected trade", the window follows the trade
+    you pick in the list.
 
 Either way the strategy sees only closed bars on its own timeframe, and its orders fill from the next minute
 on. The fill rules are the ones manual orders use: no lookahead, with slippage and commission from the order
@@ -211,6 +219,10 @@ return strategy {
   - `opts.limit = price` makes it a limit order, and `opts.stop = price` a stop order.
   - `opts.stop_loss = points` and `opts.take_profit = points` attach a bracket when the entry fills. Its two
     legs cancel each other.
+  - `opts.risk = points` sets 1 R per contract for the position this entry opens, so backtest results are also
+    reported in R. Without it, an entry's `stop_loss` distance is its R; with neither, the trade has no R.
+    It needn't be a stop: a volatility unit (say, the standard deviation the entry is measured in) works
+    too, and then a trade can lose more than 1 R. Adds to a position average their risks by size.
   - `opts.slippage = points` sets a market order's slippage, instead of the ticket's.
   - `opts.fill = "close"` fills a market order at the close of the bar that just closed, plus slippage,
     instead of at the next minute's open. This is the QuantConnect/LEAN backtest convention. Use it to
@@ -224,6 +236,45 @@ return strategy {
 
 **State and logging.** Keep state in `ctx.vars`, or in locals: a script's top-level locals persist for the
 run. `ctx:log(...)` writes to the log, with the replay time.
+
+### Plots: what the strategy sees, on the chart
+
+A strategy can draw the values it trades on: its averages, levels, stops, oscillators. Declare them in `plots`
+(the same fields as an indicator's) and record a value each bar with `ctx:plot`. The chart shows them after a
+backtest, or while the strategy trades the replay; "Strategy's plots" in the Strategy panel turns them off.
+
+```lua
+  plots = {
+    { "trend", color = "#ba68c8" },                                   -- on the price chart
+    { "stop", style = "step", hold = false, color = "#ef5350" },      -- only while it has a value each bar
+    { "z", pane = "z-score", levels = { -2, 2 }, color = "#4fc3f7" }, -- a pane of its own below the chart
+    { "daily low", hold = true, continuous = true },                  -- set once a day, held until the next
+  },
+  on_bar = function(ctx, p, bar)
+    ctx:plot("trend", ema)
+    if ctx:position() ~= 0 then ctx:plot("stop", ctx:stop_order().price) end
+    ctx:plot("z", z)
+    ctx:marker(bar.low, "up", "trend")       -- a triangle below the price ("down": above it)
+  end,
+```
+
+- `ctx:plot(name, value)` sets the value at the bar that just closed. A plot without a value on a bar has a
+  gap there. Naming a plot that isn't declared is an error.
+- `ctx:marker(price, "up" | "down", plot)` draws a triangle in the plot's colour, on that plot's pane.
+- **`pane`**: plots naming the same pane share it; without one they're drawn on the price chart. Put a pane's
+  `range = { lo, hi }` and `levels` on any of its plots.
+- **`continuous = true`**: the value is in continuous prices (`price - ctx:adj()`). The roll adjustment is
+  added back when it's recorded, so the line sits on the chart's traded prices.
+- **`hold = true`**: the value carries forward until the plot's next value, or until `ctx:plot(name, nil)`.
+  It suits values set once a day or once a trade. `style = "step"` holds by default. Without `hold`, a value
+  lasts until the strategy's next bar.
+- **Other timeframes:** on a chart finer than the strategy's timeframe, lines run straight from bar to bar.
+  Steps hold their value across the strategy's bar. On a coarser chart, each chart bar shows the last value
+  inside it.
+- **Recording:** values are recorded for every bar of the run, so a 1-minute strategy plotting every minute
+  over many years uses memory. Recording stops at 12 million bars, and the chart says so.
+
+The built-in EMA trend, RSI(2) oversold and Double seven strategies show how.
 
 ### Intraday helper: `session_tracker()`
 

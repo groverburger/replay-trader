@@ -3,6 +3,7 @@
 -- Go long when the fast EMA crosses above the slow EMA while price is above the trend EMA (short mirrored),
 -- during regular hours. The protective stop starts `stop_atr` ATRs away and trails behind the best close
 -- since entry (a chandelier stop); an opposite cross also exits. At most `max_trades` per day; flat by 15:55.
+-- Plots: the three EMAs and the trailing stop while in a trade (after a backtest, or while it trades the replay).
 return strategy {
   name = "EMA trend (5m)",
   description = "API example (no tested edge): 5-minute EMA cross, trend filter, ATR trailing stop, flat by 15:55.",
@@ -18,6 +19,12 @@ return strategy {
     { "start", 945, min = 930, max = 1500, label = "Start (hhmm)" },
     { "stop", 1530, min = 1000, max = 1555, label = "Last entry (hhmm)" },
   },
+  plots = {
+    { "fast EMA", color = "#4fc3f7", width = 1.2 },
+    { "slow EMA", color = "#ffb74d", width = 1.2 },
+    { "trend EMA", color = "#ba68c8", width = 1.6 },
+    { "stop", style = "step", hold = false, color = "#ef5350", width = 1.2 },
+  },
   init = function(ctx, p)
     -- indicators run across days, so they are created once per run, not per day
     ctx.vars = { fast = ta.ema(p.fast), slow = ta.ema(p.slow), trend = ta.ema(p.trend), atr = ta.atr(p.atr), trades = 0 }
@@ -31,6 +38,9 @@ return strategy {
     local f, s, tr = v.fast:update(bar.close), v.slow:update(bar.close), v.trend:update(bar.close)
     local atr = v.atr:update(bar.high, bar.low, bar.close)
     if not (f and s and tr and atr and pf and ps) then return end
+    ctx:plot("fast EMA", f)
+    ctx:plot("slow EMA", s)
+    ctx:plot("trend EMA", tr)
     local hhmm, pos = ctx:hhmm(), ctx:position()
 
     if hhmm >= 1555 and hhmm < 1600 then
@@ -44,7 +54,8 @@ return strategy {
       local stop = ctx:stop_order()
       if stop then
         local want = ctx:round_tick(v.best - (pos > 0 and 1 or -1) * p.stop_atr * atr)
-        if (pos > 0 and want > stop.price) or (pos < 0 and want < stop.price) then ctx:modify(stop.id, want) end
+        if (pos > 0 and want > stop.price) or (pos < 0 and want < stop.price) then ctx:modify(stop.id, want); stop.price = want end
+        ctx:plot("stop", stop.price)
       end
       -- opposite cross: exit
       if (pos > 0 and ta.crossunder(pf, f, ps, s)) or (pos < 0 and ta.crossover(pf, f, ps, s)) then

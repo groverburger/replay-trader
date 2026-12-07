@@ -25,3 +25,5 @@ void chart_draw(float w, float h);
 // Equity curves (full available width): the replay's closed trades, and the last backtest (g.bt_result).
 void equity_draw(float h);
 void backtest_curve_draw(float h);
+// The last backtest's equity, marked to market inside each trade, in a window of its own (g.eq_window).
+void equity_window();
