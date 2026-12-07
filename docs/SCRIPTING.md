@@ -327,6 +327,11 @@ Three API examples show other features and have no tested edge:
 opening range breakout (stop entries, brackets, breakeven stop), EMA trend (5-minute bars, trailing stop via
 `modify`) and VWAP reversion (moving target, time stop, daily loss limit).
 
+Level break-and-go is a port of a research study of NQ support and resistance: volatility-scaled swing levels,
+buying the break of a large-swing level after a quiet half hour, with a 3σ target and a 3σ trailing stop. In
+backtests it loses after costs in every period (about -0.2 R a trade in 2024-26). It is kept as an example of
+building levels bar by bar inside a strategy.
+
 Backtest results are hypothetical. They use 1-minute bars with conservative fill rules, so they still can't
 model queue position, partial fills or fast markets. Treat a good backtest as a reason to look closer, not as
 proof.
