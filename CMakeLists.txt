@@ -10,7 +10,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "" FORCE)
 endif()
 
-project(replay_trader VERSION 1.1 LANGUAGES CXX C)
+project(replay_trader VERSION 1.2 LANGUAGES CXX C)
 if(APPLE)
   enable_language(OBJC)    # src/mac_input.m
   enable_language(OBJCXX)  # src/mac_metal.mm, ImGui's Metal backend
